@@ -179,6 +179,24 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
+/**
+ * The id stored on send_logs.message_id MUST be the one the provider's later events carry.
+ *
+ * Amazon SES: nodemailer returns `info.messageId` = "<0100018c...-000000@email.amazonses.com>"
+ * (it decorates the id), while every SES/SNS event (Delivery, Open, Click, Bounce, Complaint) carries
+ * the bare "0100018c...-000000" in `mail.messageId` (nodemailer exposes that one as `info.response`).
+ * Storing the decorated form meant the webhook NEVER found a send_log, so every SES event —
+ * bounces, deliveries, opens, clicks — was silently dropped and the tool showed 0 bounces.
+ */
+function normalizeMessageId(info: { messageId?: string; response?: unknown }, isSes: boolean): string | undefined {
+  if (isSes && typeof info.response === 'string' && /^[A-Za-z0-9-]+$/.test(info.response.trim())) {
+    return info.response.trim();
+  }
+  const id = info.messageId;
+  if (!id) return undefined;
+  return isSes ? id.replace(/^<|>$/g, '').split('@')[0] : id;
+}
+
 export async function sendEmail(opts: SendEmailOptions): Promise<SendResult> {
   const transport = getTransport(opts.account);
   const isSes = opts.account.provider === 'ses';
@@ -206,7 +224,7 @@ export async function sendEmail(opts: SendEmailOptions): Promise<SendResult> {
       SEND_TIMEOUT_MS,
       `sendMail to ${opts.to}`
     );
-    return { success: true, messageId: info.messageId };
+    return { success: true, messageId: normalizeMessageId(info, isSes) };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     // Evict broken/timed-out transport so next email gets a fresh connection
@@ -298,17 +316,30 @@ export interface SesHealthResult {
  * safe for a brand-new SES account, but Rahul should update the account's
  * IAM policy to include ses:GetSendQuota so real throughput is used instead.
  */
+const sendRateCache = new Map<string, { rate: number; at: number; real: boolean }>();
+const RATE_CACHE_TTL_MS = 10 * 60_000;
+
 export async function getSesMaxSendRate(account: EmailAccount): Promise<number> {
   const FALLBACK_RATE = 5;
   if (account.provider !== 'ses') return FALLBACK_RATE;
   if (!account.ses_access_key_id || !account.ses_secret_access_key_encrypted) return FALLBACK_RATE;
+
+  // The quota only changes when AWS raises it, so don't pay an API round trip every chunk.
+  // A real value is cached for 10 min; a fallback (call failed / no permission) only for 1 min.
+  const hit = sendRateCache.get(account.id);
+  if (hit && Date.now() - hit.at < (hit.real ? RATE_CACHE_TTL_MS : 60_000)) return hit.rate;
+
   try {
     const region = account.ses_region || 'us-east-1';
     const ses = buildSesClient(region, account.ses_access_key_id, decryptCredential(account.ses_secret_access_key_encrypted));
     const quota = await withTimeout(ses.send(new GetSendQuotaCommand({})), SMTP_CONNECTION_TIMEOUT, 'GetSendQuota');
     const rate = quota.MaxSendRate;
-    return rate && rate > 0 ? rate : FALLBACK_RATE;
+    const real = !!(rate && rate > 0);
+    const value = real ? (rate as number) : FALLBACK_RATE;
+    sendRateCache.set(account.id, { rate: value, at: Date.now(), real });
+    return value;
   } catch {
+    sendRateCache.set(account.id, { rate: FALLBACK_RATE, at: Date.now(), real: false });
     return FALLBACK_RATE;
   }
 }
