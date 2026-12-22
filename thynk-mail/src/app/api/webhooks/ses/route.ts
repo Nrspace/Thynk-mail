@@ -26,12 +26,14 @@ async function applySesEvent(db: ReturnType<typeof createServerClient>, event: S
   const type = event.eventType || event.notificationType;
   const now = new Date().toISOString();
 
-  const { data: log } = await db
-    .from('send_logs')
-    .select('id, campaign_id, status, opened_at, clicked_at, open_count, click_count')
-    .eq('message_id', messageId)
-    .limit(1)
-    .maybeSingle();
+  const cols = 'id, campaign_id, status, opened_at, clicked_at, open_count, click_count';
+  // Exact match on the bare SES id (what new sends store)…
+  let { data: log } = await db.from('send_logs').select(cols).eq('message_id', messageId).limit(1).maybeSingle();
+  // …and fall back to the older "<id@email.amazonses.com>" form that rows sent before the
+  // id-normalisation fix were stored with (the migration also rewrites those rows).
+  if (!log) {
+    ({ data: log } = await db.from('send_logs').select(cols).like('message_id', `<${messageId}@%`).limit(1).maybeSingle());
+  }
 
   if (!log) return; // event for a send Thynk-mail didn't originate (or already purged)
 
@@ -41,7 +43,8 @@ async function applySesEvent(db: ReturnType<typeof createServerClient>, event: S
       : field === 'click_count' ? 'increment_campaign_clicks'
       : null;
     if (rpc) {
-      try { await db.rpc(rpc, { cid: log.campaign_id }); return; } catch { /* fall through */ }
+      const { error } = await db.rpc(rpc, { cid: log.campaign_id });
+      if (!error) return;
     }
     const { data: camp } = await db.from('campaigns').select(field).eq('id', log.campaign_id).single();
     if (camp) {
@@ -49,49 +52,58 @@ async function applySesEvent(db: ReturnType<typeof createServerClient>, event: S
     }
   };
 
+
   switch (type) {
     case 'Send':
       // No-op: send_logs is already marked 'sent' at send time.
       break;
 
     case 'Delivery':
-      if (!['bounced', 'complained', 'opened', 'clicked'].includes(log.status)) {
-        await db.from('send_logs').update({ status: 'delivered', delivered_at: now }).eq('id', log.id);
-      }
+      // Only 'sent' -> 'delivered'. Never downgrade opened / clicked / bounced / unsubscribed.
+      await db.from('send_logs').update({ status: 'delivered', delivered_at: now })
+        .eq('id', log.id).eq('status', 'sent');
+      await db.from('send_logs').update({ delivered_at: now }).eq('id', log.id).is('delivered_at', null);
       await db.from('events').insert({ send_log_id: log.id, type: 'delivery', metadata: event });
       break;
 
-    case 'Open':
-      await db.from('send_logs').update({
-        status: log.status === 'clicked' ? log.status : 'opened',
-        opened_at: log.opened_at ?? now,
-        open_count: (log.open_count ?? 0) + 1,
-      }).eq('id', log.id);
+    case 'Open': {
+      // Count a recipient once: only the call that flips opened_at from NULL bumps the campaign.
+      // (The tracking pixel in /api/send/track follows the same rule, so the two sources
+      //  can no longer double count the same open.)
+      const { data: first } = await db.from('send_logs').update({ opened_at: now })
+        .eq('id', log.id).is('opened_at', null).select('id');
+      await db.from('send_logs').update({ open_count: (log.open_count ?? 0) + 1 }).eq('id', log.id);
+      await db.from('send_logs').update({ status: 'opened' }).eq('id', log.id).in('status', ['sent', 'delivered']);
       await db.from('events').insert({ send_log_id: log.id, type: 'open', metadata: event });
-      if (!log.opened_at) await bumpCampaign('open_count');
+      if (first && first.length > 0) await bumpCampaign('open_count');
       break;
+    }
 
-    case 'Click':
-      await db.from('send_logs').update({
-        status: 'clicked',
-        clicked_at: log.clicked_at ?? now,
-        click_count: (log.click_count ?? 0) + 1,
-      }).eq('id', log.id);
+    case 'Click': {
+      const { data: first } = await db.from('send_logs').update({ clicked_at: now })
+        .eq('id', log.id).is('clicked_at', null).select('id');
+      const { data: firstOpen } = await db.from('send_logs').update({ opened_at: now })
+        .eq('id', log.id).is('opened_at', null).select('id'); // a click proves an open
+      await db.from('send_logs').update({ click_count: (log.click_count ?? 0) + 1 }).eq('id', log.id);
+      await db.from('send_logs').update({ status: 'clicked' }).eq('id', log.id).in('status', ['sent', 'delivered', 'opened']);
       await db.from('events').insert({ send_log_id: log.id, type: 'click', metadata: event });
-      if (!log.clicked_at) await bumpCampaign('click_count');
+      if (first && first.length > 0) await bumpCampaign('click_count');
+      if (firstOpen && firstOpen.length > 0) await bumpCampaign('open_count');
       break;
+    }
 
     case 'Bounce': {
       const b = event.bounce || {};
-      await db.from('send_logs').update({
+      // SNS can deliver the same event twice — only the first one counts.
+      const { data: firstBounce } = await db.from('send_logs').update({
         status: 'bounced',
         bounced_at: now,
         bounce_type: b.bounceType || null,
         bounce_subtype: b.bounceSubType || null,
         error_message: `SES bounce: ${b.bounceType || 'Unknown'}${b.bounceSubType ? ' / ' + b.bounceSubType : ''}`,
-      }).eq('id', log.id);
+      }).eq('id', log.id).is('bounced_at', null).select('id');
       await db.from('events').insert({ send_log_id: log.id, type: 'bounce', metadata: event });
-      await bumpCampaign('bounce_count');
+      if (firstBounce && firstBounce.length > 0) await bumpCampaign('bounce_count');
 
       // Hard bounces (Permanent) get suppressed like the existing bounce webhook does.
       if (b.bounceType === 'Permanent') {
@@ -131,6 +143,7 @@ async function applySesEvent(db: ReturnType<typeof createServerClient>, event: S
     case 'Reject':
       await db.from('send_logs').update({
         status: 'failed',
+        sent_at: null, // SES never sent it, so it must not be counted as sent
         error_message: 'Rejected by SES before sending',
       }).eq('id', log.id);
       break;

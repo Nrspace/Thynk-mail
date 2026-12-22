@@ -7,98 +7,126 @@ const PIXEL = Buffer.from(
   'base64'
 );
 
+const pixelResponse = () =>
+  new NextResponse(PIXEL, {
+    headers: {
+      'Content-Type': 'image/gif',
+      // Proxies must not cache the pixel, otherwise repeat opens are never seen (or are seen late).
+      'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+      Pragma: 'no-cache',
+    },
+  });
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Open / click tracking.
+ *
+ * COUNTING RULES (this is what fixes the inflated "Opens" number):
+ *  - A recipient counts ONCE as opened and ONCE as clicked. Only the request that actually
+ *    flips opened_at / clicked_at from NULL counts as "the" open / click — repeat hits
+ *    (re-opening the mail, image proxies re-fetching the pixel, preview panes) only bump the
+ *    per-recipient counter on send_logs and never touch the campaign totals.
+ *  - A click also marks the mail as opened (the pixel is often blocked by mail clients).
+ *  - Because only the NULL -> value transition counts, the tracking pixel and the SES "Open" event
+ *    can never double count the same recipient. The cron tick also re-counts every recent campaign
+ *    from send_logs once a minute (refresh_campaign_stats), so any drift self-heals.
+ *  - A late open must never overwrite a more important status (bounced / complained / unsubscribed).
+ */
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const id = searchParams.get('id');
   const event = searchParams.get('event');
   const url = searchParams.get('url');
 
-  if (!id || !event) {
-    return new NextResponse(PIXEL, {
-      headers: { 'Content-Type': 'image/gif', 'Cache-Control': 'no-store' },
-    });
-  }
+  if (!id || !event || !UUID_RE.test(id)) return pixelResponse();
 
   const db = createServerClient();
+  const now = new Date().toISOString();
+  const ip = req.headers.get('x-forwarded-for') ?? '';
+  const ua = req.headers.get('user-agent') ?? '';
+
+  /** Marks opened_at once. Returns the campaign id when THIS call was the first open. */
+  async function recordOpen(): Promise<string | null> {
+    const { data: first } = await db
+      .from('send_logs')
+      .update({ opened_at: now })
+      .eq('id', id)
+      .is('opened_at', null)
+      .select('campaign_id');
+
+    // Advance the status only from the "plain" states, never over bounced / clicked / etc.
+    await db.from('send_logs').update({ status: 'opened' }).eq('id', id).in('status', ['sent', 'delivered']);
+
+    if (first && first.length > 0) return first[0].campaign_id ?? null;
+    return null;
+  }
+
+  async function bumpCampaign(rpc: 'increment_campaign_opens' | 'increment_campaign_clicks', campaignId: string | null) {
+    if (!campaignId) return;
+    const { error } = await db.rpc(rpc, { cid: campaignId });
+    if (error) console.error(`[track] ${rpc} failed:`, error.message);
+  }
+
+  async function bumpLogCounter(field: 'open_count' | 'click_count') {
+    const { data } = await db.from('send_logs').select(field).eq('id', id).maybeSingle();
+    if (data) await db.from('send_logs').update({ [field]: ((data as any)[field] ?? 0) + 1 }).eq('id', id);
+  }
 
   if (event === 'open') {
-    // Update send_log opened_at (only first open)
-    await db
-      .from('send_logs')
-      .update({ status: 'opened', opened_at: new Date().toISOString() })
-      .eq('id', id)
-      .is('opened_at', null);
-
-    // Increment campaign open count
-    const { data: log } = await db
-      .from('send_logs')
-      .select('campaign_id')
-      .eq('id', id)
-      .single();
-
-    if (log?.campaign_id) {
-      try {
-        await db.rpc('increment_campaign_opens', { cid: log.campaign_id });
-      } catch (err) {
-        // Non-fatal — the open is already recorded on send_logs above, which
-        // is what every page in the app actually reads for reporting. This
-        // counter is kept as a convenience only; log so a broken/missing
-        // RPC function is visible instead of silently going unnoticed.
-        console.error('[track] increment_campaign_opens failed:', err);
-      }
+    try {
+      const firstOpenCampaign = await recordOpen();
+      await bumpLogCounter('open_count');
+      await bumpCampaign('increment_campaign_opens', firstOpenCampaign);
+      await db.from('events').insert({ send_log_id: id, type: 'open', ip_address: ip, user_agent: ua });
+    } catch (err) {
+      console.error('[track] open failed:', err);
     }
-
-    // Log event
-    await db.from('events').insert({
-      send_log_id: id,
-      type: 'open',
-      ip_address: req.headers.get('x-forwarded-for') ?? '',
-      user_agent: req.headers.get('user-agent') ?? '',
-    });
-
-    return new NextResponse(PIXEL, {
-      headers: { 'Content-Type': 'image/gif', 'Cache-Control': 'no-store' },
-    });
+    return pixelResponse();
   }
 
   if (event === 'click' && url) {
-    const decodedUrl = decodeURIComponent(url);
+    // searchParams.get() has already URL-decoded the value once; decoding it again (as the old
+    // code did) corrupts links that contain %XX sequences and throws on a stray '%'.
+    let target: URL | null = null;
+    try {
+      target = new URL(url);
+      if (target.protocol !== 'http:' && target.protocol !== 'https:') target = null;
+    } catch { target = null; }
+    if (!target) return new NextResponse('Invalid link', { status: 400 });
 
-    // Update send_log clicked_at (only first click)
-    await db
-      .from('send_logs')
-      .update({ status: 'clicked', clicked_at: new Date().toISOString() })
-      .eq('id', id)
-      .is('clicked_at', null);
+    try {
+      const { data: first } = await db
+        .from('send_logs')
+        .update({ clicked_at: now })
+        .eq('id', id)
+        .is('clicked_at', null)
+        .select('campaign_id');
 
-    // Increment campaign click count
-    const { data: log } = await db
-      .from('send_logs')
-      .select('campaign_id')
-      .eq('id', id)
-      .single();
+      // A click proves the mail was opened.
+      const { data: firstOpen } = await db
+        .from('send_logs')
+        .update({ opened_at: now })
+        .eq('id', id)
+        .is('opened_at', null)
+        .select('campaign_id');
 
-    if (log?.campaign_id) {
-      try {
-        await db.rpc('increment_campaign_clicks', { cid: log.campaign_id });
-      } catch (err) {
-        console.error('[track] increment_campaign_clicks failed:', err);
-      }
+      await db.from('send_logs').update({ status: 'clicked' }).eq('id', id).in('status', ['sent', 'delivered', 'opened']);
+      await bumpLogCounter('click_count');
+
+      await bumpCampaign('increment_campaign_clicks', first?.[0]?.campaign_id ?? null);
+      await bumpCampaign('increment_campaign_opens', firstOpen?.[0]?.campaign_id ?? null);
+
+      await db.from('events').insert({
+        send_log_id: id, type: 'click', metadata: { url: target.toString() }, ip_address: ip, user_agent: ua,
+      });
+    } catch (err) {
+      // Never block the visitor from reaching the link because tracking failed.
+      console.error('[track] click failed:', err);
     }
 
-    // Log event
-    await db.from('events').insert({
-      send_log_id: id,
-      type: 'click',
-      metadata: { url: decodedUrl },
-      ip_address: req.headers.get('x-forwarded-for') ?? '',
-      user_agent: req.headers.get('user-agent') ?? '',
-    });
-
-    return NextResponse.redirect(decodedUrl);
+    return NextResponse.redirect(target.toString());
   }
 
-  return new NextResponse(PIXEL, {
-    headers: { 'Content-Type': 'image/gif', 'Cache-Control': 'no-store' },
-  });
+  return pixelResponse();
 }

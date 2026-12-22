@@ -6,6 +6,7 @@ import { redirect } from 'next/navigation';
 import { getCurrentUser, getActiveProjectId } from '@/lib/session';
 import DashboardCharts from '@/components/dashboard/DashboardCharts';
 import DashboardRangeSelect from '@/components/dashboard/DashboardRangeSelect';
+import { getSendStats, sumBuckets } from '@/lib/report-stats';
 
 // Server-side copy of the range labels, kept in sync with RANGE_OPTIONS in
 // DashboardRangeSelect.tsx. This can't just import RANGE_OPTIONS from that
@@ -93,43 +94,17 @@ async function getDashboardData(teamId: string, rangeParam: string, from?: strin
   // ── 3. Totals for the selected range — account-scoped send_logs ──────────
   // Used for the top stat cards (Sent, Opened, Open Rate, etc.).
   // Paginated to avoid the Supabase 1000-row default cap.
-  let totalSent = 0, totalOpened = 0, totalClicked = 0, totalBounced = 0, totalFailed = 0;
+  // Counted from unique send_logs with the same rules as the campaign counters
+  // (sent = sent_at set, opened = opened/clicked, bounced = bounced/complained) via one SQL
+  // aggregate — see lib/report-stats.ts. The old status-based tally dropped mails from "sent"
+  // as soon as they were bounced/unsubscribed and ignored opens once the status moved on.
+  const buckets = await getSendStats(db, teamId, since, until);
+  const sums = sumBuckets(buckets);
+  const totalSent = sums.sent, totalOpened = sums.opened, totalClicked = sums.clicked;
+  const totalBounced = sums.bounced, totalFailed = sums.failed;
   const accountSentMap: Record<string, number> = {};
-
-  if (teamAccountIds.length > 0) {
-    let pg = 0;
-    const pageSize = 1000;
-    while (true) {
-      const { data: batch } = await db
-        .from('send_logs')
-        .select('status, account_id')
-        .in('account_id', teamAccountIds)
-        .gte('created_at', sinceISO)
-        .lte('created_at', untilISO)
-        .not('status', 'eq', 'queued')
-        .range(pg * pageSize, (pg + 1) * pageSize - 1);
-
-      const rows = batch ?? [];
-      for (const log of rows) {
-        const isSent   = ['sent', 'delivered', 'opened', 'clicked'].includes(log.status);
-        const isOpened = log.status === 'opened' || log.status === 'clicked';
-        const isClick  = log.status === 'clicked';
-        const isBounce = log.status === 'bounced';
-        const isFail   = log.status === 'failed';
-
-        if (isSent)   totalSent++;
-        if (isOpened) totalOpened++;
-        if (isClick)  totalClicked++;
-        if (isBounce) totalBounced++;
-        if (isFail)   totalFailed++;
-
-        if (isSent && log.account_id) {
-          accountSentMap[log.account_id] = (accountSentMap[log.account_id] ?? 0) + 1;
-        }
-      }
-      if (rows.length < pageSize) break;
-      pg++;
-    }
+  for (const b of buckets) {
+    if (b.account_id) accountSentMap[b.account_id] = (accountSentMap[b.account_id] ?? 0) + b.sent;
   }
 
   const accountsWithSent = accounts.map((a: any) => ({

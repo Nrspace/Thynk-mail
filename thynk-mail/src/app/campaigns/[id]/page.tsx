@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { ArrowLeft, Send, Users, Eye, MousePointer, AlertCircle } from 'lucide-react';
 import { notFound, redirect } from 'next/navigation';
 import { getCurrentUser, getActiveProjectId } from '@/lib/session';
+import { refreshCampaignStats } from '@/lib/campaign-stats';
 
 interface Props { params: { id: string } }
 
@@ -18,6 +19,7 @@ export default async function CampaignDetailPage({ params }: Props) {
   if (!projectId) redirect('/projects');
 
   const db = createServerClient();
+  await refreshCampaignStats(db, params.id).catch(() => {});
   const { data: campaign } = await db
     .from('campaigns')
     .select('*')

@@ -5,6 +5,7 @@ import { notFound, redirect } from 'next/navigation';
 import { getCurrentUser, getActiveProjectId } from '@/lib/session';
 import { computeSchedule, formatInTz } from '@/lib/sequence-time';
 import SequenceActions from '@/components/sequences/SequenceActions';
+import { refreshCampaignStatsMany } from '@/lib/campaign-stats';
 
 interface Props { params: { id: string } }
 
@@ -40,6 +41,8 @@ export default async function SequenceDetailPage({ params }: Props) {
 
   const { data: steps } = await db.from('sequence_steps').select('*').eq('sequence_id', seq.id).order('step_number');
   const campIds = (steps ?? []).map((s: any) => s.campaign_id).filter(Boolean);
+  // Re-count sent / opens / clicks / bounces from send_logs so this page always shows true numbers.
+  await refreshCampaignStatsMany(db, campIds);
   const { data: camps } = campIds.length ? await db.from('campaigns').select('*').in('id', campIds) : { data: [] as any[] };
   const campById = new Map<string, any>((camps ?? []).map((c: any) => [c.id, c]));
 

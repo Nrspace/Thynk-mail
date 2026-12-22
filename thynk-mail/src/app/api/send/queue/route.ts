@@ -44,8 +44,11 @@ export async function POST(req: NextRequest) {
       // Mark sending (idempotent — the cron tick and repeated browser
       // reconnects will happily pick this campaign up regardless of who
       // flipped it to 'sending' first).
+      // Only draft / paused / failed campaigns may be (re)started from here. The old
+      // `.neq('status','sending')` also flipped FINISHED ('sent') campaigns back to
+      // 'sending' whenever a stale browser tab re-posted — which froze sequences behind them.
       await db.from('campaigns').update({ status: 'sending' })
-        .eq('id', campaign_id).eq('team_id', projectId).neq('status', 'sending');
+        .eq('id', campaign_id).eq('team_id', projectId).in('status', ['draft', 'paused', 'failed', 'scheduled']);
 
       const result = await processCampaignChunk(campaign_id, projectId, emit);
 
@@ -62,7 +65,7 @@ export async function POST(req: NextRequest) {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error('[send/queue]', msg);
-      try { await db.from('campaigns').update({ status: 'failed' }).eq('id', campaign_id); } catch {}
+      try { await db.from('campaigns').update({ status: 'failed' }).eq('id', campaign_id).eq('status', 'sending'); } catch {}
       emit('error', { error: msg });
     } finally {
       done();

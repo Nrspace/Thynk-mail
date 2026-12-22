@@ -3,6 +3,7 @@ import { createServerClient } from '@/lib/supabase';
 import { requireProjectContext } from '@/lib/api-auth';
 import { runSequenceTick } from '@/lib/sequence-scheduler';
 import { processCampaignChunk } from '@/lib/campaign-sender';
+import { refreshCampaignStatsMany } from '@/lib/campaign-stats';
 
 export const maxDuration = 300;
 
@@ -29,7 +30,17 @@ export async function POST() {
   let sent = 0;
   for (const c of sending ?? []) {
     if (Date.now() - start > BUDGET_MS) break;
-    try { const o = await processCampaignChunk(c.id, projectId); sent += o.sent; } catch { /* next tick retries */ }
+    try {
+      // Whatever time is left (minus a margin) is this campaign's budget — same engine as the cron.
+      const budgetMs = Math.max(15_000, BUDGET_MS - (Date.now() - start) - 10_000);
+      const o = await processCampaignChunk(c.id, projectId, undefined, { budgetMs }); sent += o.sent;
+    } catch { /* next tick retries */ }
   }
+  // Keep opens / clicks / bounces of this project's recent campaigns exact.
+  try {
+    const { data: recent } = await db.from('campaigns').select('id').eq('team_id', projectId)
+      .order('created_at', { ascending: false }).limit(30);
+    await refreshCampaignStatsMany(db, (recent ?? []).map((r: any) => r.id));
+  } catch { /* cosmetic */ }
   return NextResponse.json({ sending: sending?.length ?? 0, sent, sequences });
 }

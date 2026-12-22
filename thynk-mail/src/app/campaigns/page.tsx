@@ -1,4 +1,5 @@
 import { createServerClient } from '@/lib/supabase';
+import { refreshCampaignStatsMany } from '@/lib/campaign-stats';
 import Link from 'next/link';
 import { Send, Plus, Calendar, Loader2, Workflow } from 'lucide-react';
 import { redirect } from 'next/navigation';
@@ -24,6 +25,11 @@ export default async function CampaignsPage() {
   if (!projectId) redirect('/projects');
 
   const db = createServerClient();
+
+  // Re-count the newest campaigns from send_logs so Sent / Opens / Clicks / Bounces are exact.
+  const { data: latest } = await db.from('campaigns').select('id').eq('team_id', projectId)
+    .order('created_at', { ascending: false }).limit(30);
+  await refreshCampaignStatsMany(db, (latest ?? []).map((c: any) => c.id));
 
   const { data, error } = await db
     .from('campaigns')
