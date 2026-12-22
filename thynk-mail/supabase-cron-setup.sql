@@ -20,7 +20,7 @@ select cron.schedule(
   select net.http_get(
     url                  := 'https://YOUR-APP-URL/api/cron/send-tick',
     headers              := jsonb_build_object('Authorization', 'Bearer YOUR-CRON-SECRET'),
-    timeout_milliseconds := 60000
+    timeout_milliseconds := 290000   -- a tick can now keep sending for up to ~4.5 minutes
   );
   $$
 );
